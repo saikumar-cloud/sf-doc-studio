@@ -4,6 +4,7 @@ import { SessionExpiredError, getOrgInfo, type OrgInfo } from '../services/sales
 import { askAI, aiErrorText, parseFallback } from '../services/ai'
 import type { SFObject } from '../services/salesforce/metadata'
 import AIText from './AIText'
+import { generateCoverageTest, localSyntaxProblem } from '../services/salesforce/testgen'
 
 interface Props {
   instanceUrl: string
@@ -37,6 +38,8 @@ export default function TestWriter({ instanceUrl, accessToken, apiKey, objects, 
   const [fixFallback, setFixFallback] = useState('')
   const [pasteOpen, setPasteOpen] = useState(false)
   const [needsRecords, setNeedsRecords] = useState(true)
+  const [sourceBody, setSourceBody] = useState('')
+  const [builtWithoutAI, setBuiltWithoutAI] = useState(false)
   const [pasteText, setPasteText] = useState('')
 
   const fail = (e: unknown) => { if (e instanceof SessionExpiredError) onExpired(); else setError((e as Error).message) }
@@ -59,6 +62,7 @@ export default function TestWriter({ instanceUrl, accessToken, apiKey, objects, 
     try {
       setStep('Reading the code...')
       const { body, table } = await fetchApexBody(instanceUrl, accessToken, item)
+      setSourceBody(body); setBuiltWithoutAI(false)
       const recs = item.type === 'ApexTrigger' || usesRecords(body)
       setNeedsRecords(recs)
       if (/@isTest/i.test(body.slice(0, 400))) setIsTestAlready(true)
@@ -78,62 +82,100 @@ export default function TestWriter({ instanceUrl, accessToken, apiKey, objects, 
 
   const isProduction = org ? org.isProduction : true
 
+  const canBuildWithoutAI = picked?.type === 'ApexClass' && !!sourceBody && !!generateCoverageTest(sourceBody, [], 'X')
+
+  // Builds a coverage test from the code itself, no AI involved.
+  const buildQuick = (className?: string) => generateCoverageTest(sourceBody, objects.map(o => o.name), className || baseName)
+
+  const quickCoverage = () => {
+    const code = buildQuick()
+    if (!code) { setError('A quick coverage test can only be built for classes with public methods.'); return }
+    setResult(code); setBuiltWithoutAI(true); setRunLog([]); setFinal(null); setFixFallback(''); setError(''); setSavedId(undefined)
+  }
+
   // Save the draft to the org, run it, and let the AI fix compile errors or failing tests (up to 3 tries).
+  // If the AI can't get it working, fall back to a coverage test built without AI.
   const runInOrg = async () => {
     if (!result || isProduction) return
     setRunningInOrg(true); setRunLog([]); setFinal(null); setFixFallback(''); setError('')
     const log = (text: string, tone: 'info' | 'ok' | 'err' = 'info') => setRunLog(l => [...l, { text, tone }])
-    let code = cleanApex(result, picked?.name, needsRecords)
+    let code = builtWithoutAI ? result : cleanApex(result, picked?.name, needsRecords)
     if (code !== result) setResult(code)
     let id = savedId
     let name = testClassName(code) || testName
+
+    // One save-and-run; returns null on success, or the problem text.
+    const attemptOnce = async (label: string): Promise<{ problem: string, run?: TestRun }> => {
+      log(`${label}: saving ${name} to the org...`)
+      const local = localSyntaxProblem(code)
+      if (local) {
+        log('Not saved, the code is invalid: ' + local, 'err')
+        return { problem: 'Compile error: ' + local }
+      }
+      try {
+        id = await saveClass(instanceUrl, accessToken, name, code, id)
+        setSavedId(id)
+      } catch (e) {
+        if (e instanceof SessionExpiredError) throw e
+        id = undefined; setSavedId(undefined)
+        log('Compile error: ' + (e as Error).message, 'err')
+        return { problem: 'Compile error: ' + (e as Error).message + compileHint((e as Error).message) }
+      }
+      log('Running the tests...')
+      const run = await runTests(instanceUrl, accessToken, name)
+      if (!run.failures.length) {
+        log(`✅ All ${run.run} tests passed.`, 'ok')
+        return { problem: '', run }
+      }
+      let problem = `${run.failures.length} of ${run.run} test methods failed:\n` + run.failures.map(f => `- ${f.method}: ${f.message}\n  ${f.stack}`).join('\n')
+      const groups = new Map<string, string[]>()
+      for (const f of run.failures) groups.set(f.message.trim(), [...(groups.get(f.message.trim()) || []), f.method])
+      log(`${run.failures.length} of ${run.run} test methods failed:\n` + [...groups].map(([msg, methods]) => `- ${methods.join(', ')}:\n  ${msg.replace(/\n\s*\n/g, '\n')}`).join('\n'), 'err')
+      const orgIssue = orgAutomationProblem(run.failures)
+      if (orgIssue) log(`Note: these failures come from automation in your org, not from the test itself. ${orgIssue.trigger} fails when test records are saved${orgIssue.cause ? ': ' + orgIssue.cause : ''}${orgIssue.where ? ' (' + orgIssue.where + ')' : ''}. ${needsRecords ? 'Fix that trigger, or the tests that need these records will keep failing.' : 'The code under test needs no records, so the AI will remove the test data.'}`, 'info')
+      problem += failureHint(problem, needsRecords)
+      return { problem, run }
+    }
+
     try {
       if (!id) {
         const free = await freeClassName(instanceUrl, accessToken, name)
         if (free !== name) { log(`A class named ${name} already exists, so this one is saved as ${free}.`); code = renameClass(code, name, free); name = free; setResult(code) }
       }
-      for (let attempt = 1; attempt <= 3; attempt++) {
-        log(`Attempt ${attempt}: saving ${name} to the org...`)
-        let problem = ''
-        try {
-          id = await saveClass(instanceUrl, accessToken, name, code, id)
-          setSavedId(id)
-        } catch (e) {
-          if (e instanceof SessionExpiredError) throw e
-          id = undefined; setSavedId(undefined)
-          problem = 'Compile error: ' + (e as Error).message + compileHint((e as Error).message)
-          log('Compile error: ' + (e as Error).message, 'err')
-        }
-        if (!problem) {
-          log('Running the tests...')
-          const run = await runTests(instanceUrl, accessToken, name)
-          if (!run.failures.length) {
-            log(`✅ All ${run.run} tests passed.`, 'ok')
-            setFinal({ passed: true, run, name })
-            break
-          }
-          problem = `${run.failures.length} of ${run.run} test methods failed:\n` + run.failures.map(f => `- ${f.method}: ${f.message}\n  ${f.stack}`).join('\n')
-          // Show each distinct error once, with the methods it affected.
-          const groups = new Map<string, string[]>()
-          for (const f of run.failures) groups.set(f.message.trim(), [...(groups.get(f.message.trim()) || []), f.method])
-          log(`${run.failures.length} of ${run.run} test methods failed:\n` + [...groups].map(([msg, methods]) => `- ${methods.join(', ')}:\n  ${msg.replace(/\n\s*\n/g, '\n')}`).join('\n'), 'err')
-          const orgIssue = orgAutomationProblem(run.failures)
-          if (orgIssue) log(`Note: these failures come from automation in your org, not from the test itself. ${orgIssue.trigger} fails when test records are saved${orgIssue.cause ? ': ' + orgIssue.cause : ''}${orgIssue.where ? ' (' + orgIssue.where + ')' : ''}. ${needsRecords ? 'Fix that trigger, or the tests that need these records will keep failing.' : 'The code under test needs no records, so the AI will remove the test data.'}`, 'info')
-          problem += failureHint(problem, needsRecords)
-          if (attempt === 3) { setFinal({ passed: false, run, name }) }
-        }
-        if (attempt === 3) { log('Stopped after 3 attempts. Try "Write a new version", or fix the class yourself and use "Paste a version".', 'err'); break }
+      let lastRun: TestRun | undefined
+      let passed = false
+      const maxAttempts = builtWithoutAI ? 1 : 3
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        const r = await attemptOnce(`Attempt ${attempt}`)
+        lastRun = r.run || lastRun
+        if (!r.problem) { passed = true; setFinal({ passed: true, run: r.run!, name }); break }
+        if (attempt === maxAttempts || builtWithoutAI) break
         log('Asking the AI to fix it...')
         try {
-          let fixed = cleanApex(await askAI(buildFixPrompt(prompt, code, problem), apiKey), picked?.name, needsRecords)
+          let fixed = cleanApex(await askAI(buildFixPrompt(prompt, code, r.problem), apiKey), picked?.name, needsRecords)
           const n = testClassName(fixed)
           if (n && n !== name) fixed = renameClass(fixed, n, name)
           code = fixed; setResult(code)
         } catch (e) {
           setFixFallback(aiErrorText(e))
-          log("The AI couldn't make the fix on this device. See the option below.", 'err')
+          log("The AI couldn't make the fix on this device.", 'err')
           break
         }
+      }
+
+      if (!passed && !builtWithoutAI && canBuildWithoutAI) {
+        const quick = buildQuick(name)
+        if (quick) {
+          log('The AI could not produce a working test, so SF Doc Studio is building a coverage test from your code without AI...')
+          code = quick; setResult(code); setBuiltWithoutAI(true); setFixFallback('')
+          const r = await attemptOnce('Coverage test')
+          lastRun = r.run || lastRun
+          if (!r.problem) { passed = true; setFinal({ passed: true, run: r.run!, name }) }
+        }
+      }
+      if (!passed) {
+        if (lastRun) setFinal({ passed: false, run: lastRun, name })
+        log('Stopped. Try "Write a new version", or fix the class yourself and use "Paste a version".', 'err')
       }
     } catch (e) { fail(e) }
     setRunningInOrg(false)
@@ -148,7 +190,7 @@ export default function TestWriter({ instanceUrl, accessToken, apiKey, objects, 
   const usePasted = () => {
     const code = cleanApex(pasteText, picked?.name, needsRecords)
     if (!code) return
-    setResult(code); setPasteText(''); setPasteOpen(false); setRunLog([]); setFinal(null); setFixFallback('')
+    setResult(code); setPasteText(''); setPasteOpen(false); setRunLog([]); setFinal(null); setFixFallback(''); setBuiltWithoutAI(false)
   }
 
   const copy = async () => {
@@ -203,13 +245,15 @@ export default function TestWriter({ instanceUrl, accessToken, apiKey, objects, 
           isCode ? (
             <div style={box}>
               <div style={{ display: 'flex', alignItems: 'center', gap: '6px', marginBottom: '8px' }}>
-                <div style={{ flex: 1, fontSize: '11px', fontWeight: 700, color: '#3fb950' }}>✅ DRAFT: {testName}.cls</div>
+                <div style={{ flex: 1, fontSize: '11px', fontWeight: 700, color: '#3fb950' }}>✅ {builtWithoutAI ? 'COVERAGE TEST (NO AI)' : 'DRAFT'}: {testName}.cls</div>
                 <button onClick={copy} style={{ ...btn('#21262d'), color: '#e6edf3', padding: '4px 8px' }}>{copied ? 'Copied' : '📋 Copy'}</button>
                 <button onClick={download} style={{ ...btn('#21262d'), color: '#e6edf3', padding: '4px 8px' }}>⬇ .cls</button>
               </div>
               <pre style={{ background: '#0d1117', border: '1px solid #21262d', borderRadius: '6px', padding: '8px', margin: 0, maxHeight: '420px', overflow: 'auto', fontSize: '11px', lineHeight: 1.5, color: '#e6edf3', fontFamily: 'ui-monospace, Menlo, monospace', whiteSpace: 'pre' }}>{result}</pre>
               <div style={{ fontSize: '10px', color: '#8b949e', marginTop: '8px', lineHeight: 1.5 }}>
-                This is a starting draft: review it, deploy it to a sandbox (Developer Console, VS Code or your pipeline), run it, and adjust anything that fails. Salesforce requires 75% coverage to deploy to production.
+                {builtWithoutAI
+                  ? 'Built from your code without AI: it calls each public method with values from the code so its branches run. It gives coverage but only checks that the code runs; add assertions on the results for real tests.'
+                  : 'This is a starting draft: review it, deploy it to a sandbox (Developer Console, VS Code or your pipeline), run it, and adjust anything that fails. Salesforce requires 75% coverage to deploy to production.'}
               </div>
               <button onClick={runInOrg} disabled={runningInOrg || isProduction} style={{ ...btn('linear-gradient(135deg, #238636, #1a7f37)', runningInOrg || isProduction), width: '100%', marginTop: '10px' }}>
                 {runningInOrg ? 'Working...' : '▶ Save & run in this org'}
@@ -219,7 +263,10 @@ export default function TestWriter({ instanceUrl, accessToken, apiKey, objects, 
                   ? (org ? 'Saving and running tests is only available in sandboxes and developer orgs. Copy the class into a sandbox instead.' : 'Checking org type...')
                   : 'Saves the class to this org, runs it, and lets the AI fix compile errors or failing tests (up to 3 tries).'}
               </div>
-              <button onClick={() => generate(picked)} disabled={runningInOrg} style={{ ...btn('#21262d', runningInOrg), color: '#8b949e', width: '100%', marginTop: '8px' }}>↻ Write a new version</button>
+              <div style={{ display: 'flex', gap: '6px', marginTop: '8px' }}>
+                <button onClick={() => generate(picked)} disabled={runningInOrg} style={{ ...btn('#21262d', runningInOrg), color: '#8b949e', flex: 1 }}>↻ New AI version</button>
+                {canBuildWithoutAI && <button onClick={quickCoverage} disabled={runningInOrg} style={{ ...btn('#21262d', runningInOrg), color: '#e3b341', flex: 1 }}>⚡ Quick coverage test (no AI)</button>}
+              </div>
               <button onClick={() => setPasteOpen(o => !o)} style={{ background: 'none', border: 'none', color: '#58a6ff', cursor: 'pointer', fontSize: '11px', marginTop: '8px', padding: 0 }}>{pasteOpen ? '▾' : '▸'} Paste a version</button>
               {pasteOpen && (
                 <div style={{ marginTop: '6px' }}>
@@ -230,7 +277,10 @@ export default function TestWriter({ instanceUrl, accessToken, apiKey, objects, 
               )}
             </div>
           ) : (
-            <div style={box}><AIText text={result} purpose="code" /></div>
+            <div style={box}>
+              <AIText text={result} purpose="code" />
+              {canBuildWithoutAI && <button onClick={quickCoverage} style={{ ...btn('#21262d'), color: '#e3b341', width: '100%', marginTop: '10px' }}>⚡ Quick coverage test instead (no AI)</button>}
+            </div>
           )
         )}
 

@@ -1,6 +1,6 @@
 # Privacy Policy - SF Doc Studio
 
-Last updated: December 1, 2026 (version 1.4.3)
+Last updated: December 1, 2026 (version 1.4.4)
 
 SF Doc Studio is a Chrome extension that documents and analyzes the configuration (metadata) of a Salesforce org you connect it to. This policy explains what the extension handles and where it goes.
 
@@ -36,7 +36,7 @@ The documentation and impact features read metadata (how your org is configured)
 - If you have no logs and choose "Start a 30-minute debug log for me" and confirm, the extension creates a debug level named "SF Doc Studio" and a 30-minute trace flag for your user, the same as Setup → Debug Logs.
 
 **Apex Test Writer (only when you use it):**
-- Reads the code of the Apex class or trigger you choose and the required fields of the objects it uses, and gives them to the AI to draft a test class. The draft is shown to you to copy or download. Only if you click "Save & run in this org" (available in sandboxes and developer orgs, not production) does the extension save the test class to your org, run it, and, if it fails, give the error to the AI to fix and save the corrected version (up to 3 times). You can delete the class from the same screen.
+- Reads the code of the Apex class or trigger you choose and the required fields of the objects it uses, and gives them to the AI to draft a test class. The "Quick coverage test (no AI)" option builds a test class from the code on your computer without sending it anywhere. The draft is shown to you to copy or download. Only if you click "Save & run in this org" (available in sandboxes and developer orgs, not production) does the extension save the test class to your org, run it, and, if it fails, give the error to the AI to fix and save the corrected version (up to 3 times). You can delete the class from the same screen.
 
 ## Plain-English queries
 
