@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
-import { listApex, fetchApexBody, buildTestPrompt, cleanApex, testClassName, renameClass, freeClassName, saveClass, deleteClass, runTests, buildFixPrompt, type ApexItem, type TestRun } from '../services/salesforce/tests'
+import { listApex, fetchApexBody, buildTestPrompt, cleanApex, compileHint, testClassName, renameClass, freeClassName, saveClass, deleteClass, runTests, buildFixPrompt, type ApexItem, type TestRun } from '../services/salesforce/tests'
 import { SessionExpiredError, getOrgInfo, type OrgInfo } from '../services/salesforce/data'
-import { askAI, aiErrorText, parseFallback, openInClaude } from '../services/ai'
+import { askAI, aiErrorText, parseFallback } from '../services/ai'
 import type { SFObject } from '../services/salesforce/metadata'
 import AIText from './AIText'
 
@@ -35,10 +35,8 @@ export default function TestWriter({ instanceUrl, accessToken, apiKey, objects, 
   const [savedId, setSavedId] = useState<string | undefined>(undefined)
   const [final, setFinal] = useState<{ passed: boolean, run: TestRun, name: string } | null>(null)
   const [fixFallback, setFixFallback] = useState('')
-  const [lastProblem, setLastProblem] = useState('')
   const [pasteOpen, setPasteOpen] = useState(false)
   const [pasteText, setPasteText] = useState('')
-  const [claudeNote, setClaudeNote] = useState('')
 
   const fail = (e: unknown) => { if (e instanceof SessionExpiredError) onExpired(); else setError((e as Error).message) }
 
@@ -56,7 +54,7 @@ export default function TestWriter({ instanceUrl, accessToken, apiKey, objects, 
 
   const generate = async (item: { name: string, type: 'ApexClass' | 'ApexTrigger' }) => {
     setPicked(item); setResult(''); setError(''); setCopied(false); setIsTestAlready(false); setLoading(true)
-    setRunLog([]); setFinal(null); setFixFallback(''); setLastProblem(''); setSavedId(undefined); setClaudeNote('')
+    setRunLog([]); setFinal(null); setFixFallback(''); setSavedId(undefined)
     try {
       setStep('Reading the code...')
       const { body, table } = await fetchApexBody(instanceUrl, accessToken, item)
@@ -65,7 +63,7 @@ export default function TestWriter({ instanceUrl, accessToken, apiKey, objects, 
       const prompt = await buildTestPrompt(instanceUrl, accessToken, item, body, objects, table)
       setPrompt(prompt)
       setStep('Writing the test class (this can take 20–60 seconds)...')
-      try { setResult(cleanApex(await askAI(prompt, apiKey))) }
+      try { setResult(cleanApex(await askAI(prompt, apiKey), item.name)) }
       catch (e) { setResult(aiErrorText(e)) }
     } catch (e) { fail(e) }
     setStep(''); setLoading(false)
@@ -82,7 +80,8 @@ export default function TestWriter({ instanceUrl, accessToken, apiKey, objects, 
     if (!result || isProduction) return
     setRunningInOrg(true); setRunLog([]); setFinal(null); setFixFallback(''); setError('')
     const log = (text: string, tone: 'info' | 'ok' | 'err' = 'info') => setRunLog(l => [...l, { text, tone }])
-    let code = result
+    let code = cleanApex(result, picked?.name)
+    if (code !== result) setResult(code)
     let id = savedId
     let name = testClassName(code) || testName
     try {
@@ -99,32 +98,31 @@ export default function TestWriter({ instanceUrl, accessToken, apiKey, objects, 
         } catch (e) {
           if (e instanceof SessionExpiredError) throw e
           id = undefined; setSavedId(undefined)
-          problem = 'Compile error: ' + (e as Error).message
-          log(problem, 'err')
+          problem = 'Compile error: ' + (e as Error).message + compileHint((e as Error).message)
+          log('Compile error: ' + (e as Error).message, 'err')
         }
         if (!problem) {
           log('Running the tests...')
           const run = await runTests(instanceUrl, accessToken, name)
           if (!run.failures.length) {
             log(`✅ All ${run.run} tests passed.`, 'ok')
-            setFinal({ passed: true, run, name }); setLastProblem('')
+            setFinal({ passed: true, run, name })
             break
           }
           problem = `${run.failures.length} of ${run.run} test methods failed:\n` + run.failures.map(f => `- ${f.method}: ${f.message}\n  ${f.stack}`).join('\n')
           log(problem, 'err')
           if (attempt === 3) { setFinal({ passed: false, run, name }) }
         }
-        setLastProblem(problem)
-        if (attempt === 3) { log('Stopped after 3 attempts. Try "Improve with Claude" below.', 'err'); break }
+        if (attempt === 3) { log('Stopped after 3 attempts. Try "Write a new version", or fix the class yourself and use "Paste a version".', 'err'); break }
         log('Asking the AI to fix it...')
         try {
-          let fixed = cleanApex(await askAI(buildFixPrompt(prompt, code, problem), apiKey))
+          let fixed = cleanApex(await askAI(buildFixPrompt(prompt, code, problem), apiKey), picked?.name)
           const n = testClassName(fixed)
           if (n && n !== name) fixed = renameClass(fixed, n, name)
           code = fixed; setResult(code)
         } catch (e) {
           setFixFallback(aiErrorText(e))
-          log("The AI couldn't make the fix here. Use Claude below.", 'err')
+          log("The AI couldn't make the fix on this device. See the option below.", 'err')
           break
         }
       }
@@ -138,14 +136,8 @@ export default function TestWriter({ instanceUrl, accessToken, apiKey, objects, 
     catch (e) { fail(e) }
   }
 
-  const improveWithClaude = async () => {
-    const text = lastProblem ? buildFixPrompt(prompt, result, lastProblem) : prompt + '\n\nA first draft is below. Review it, fix any Apex syntax or logic errors, and return the complete improved test class.\n\n' + result
-    const ok = await openInClaude(text)
-    setClaudeNote(ok ? 'Copied. Paste it into the Claude tab that just opened, then use "Paste a version" below to bring Claude\'s class back here.' : "Claude is open, but copying failed. Try again.")
-  }
-
   const usePasted = () => {
-    const code = cleanApex(pasteText)
+    const code = cleanApex(pasteText, picked?.name)
     if (!code) return
     setResult(code); setPasteText(''); setPasteOpen(false); setRunLog([]); setFinal(null); setFixFallback('')
   }
@@ -218,12 +210,8 @@ export default function TestWriter({ instanceUrl, accessToken, apiKey, objects, 
                   ? (org ? 'Saving and running tests is only available in sandboxes and developer orgs. Copy the class into a sandbox instead.' : 'Checking org type...')
                   : 'Saves the class to this org, runs it, and lets the AI fix compile errors or failing tests (up to 3 tries).'}
               </div>
-              <div style={{ display: 'flex', gap: '6px', marginTop: '8px' }}>
-                <button onClick={improveWithClaude} disabled={runningInOrg} style={{ ...btn('linear-gradient(135deg, #d97757, #b55a3c)', runningInOrg), flex: 1 }}>✨ Improve with Claude</button>
-                <button onClick={() => generate(picked)} disabled={runningInOrg} style={{ ...btn('#21262d', runningInOrg), color: '#8b949e', flex: 1 }}>↻ New version</button>
-              </div>
-              {claudeNote && <div style={{ fontSize: '11px', color: '#3fb950', marginTop: '6px' }}>{claudeNote}</div>}
-              <button onClick={() => setPasteOpen(o => !o)} style={{ background: 'none', border: 'none', color: '#58a6ff', cursor: 'pointer', fontSize: '11px', marginTop: '8px', padding: 0 }}>{pasteOpen ? '▾' : '▸'} Paste a version (for example from Claude)</button>
+              <button onClick={() => generate(picked)} disabled={runningInOrg} style={{ ...btn('#21262d', runningInOrg), color: '#8b949e', width: '100%', marginTop: '8px' }}>↻ Write a new version</button>
+              <button onClick={() => setPasteOpen(o => !o)} style={{ background: 'none', border: 'none', color: '#58a6ff', cursor: 'pointer', fontSize: '11px', marginTop: '8px', padding: 0 }}>{pasteOpen ? '▾' : '▸'} Paste a version</button>
               {pasteOpen && (
                 <div style={{ marginTop: '6px' }}>
                   <textarea value={pasteText} onChange={e => setPasteText(e.target.value)} rows={6} spellCheck={false} placeholder="Paste the full test class here"

@@ -112,13 +112,64 @@ Code under test (${item.type} ${item.name}):
 ${body}`
 }
 
-export function cleanApex(text: string): string {
+// Finds the index just past the brace that closes the block opening at `open`,
+// skipping braces inside strings and comments.
+function blockEnd(code: string, open: number): number {
+  let depth = 0
+  for (let i = open; i < code.length; i++) {
+    const c = code[i], n = code[i + 1]
+    if (c === '/' && n === '/') { const e = code.indexOf('\n', i); i = e < 0 ? code.length : e; continue }
+    if (c === '/' && n === '*') { const e = code.indexOf('*/', i + 2); i = e < 0 ? code.length : e + 1; continue }
+    if (c === "'") { for (i++; i < code.length && code[i] !== "'"; i++) if (code[i] === '\\') i++; continue }
+    if (c === '{') depth++
+    else if (c === '}') { depth--; if (depth === 0) return i + 1 }
+  }
+  return -1
+}
+
+interface TopClass { start: number, end: number, name: string, text: string, isTest: boolean }
+
+// Top-level class declarations (with their annotations and modifiers) in order.
+function topLevelClasses(code: string): TopClass[] {
+  const out: TopClass[] = []
+  const decl = /((?:@\w+(?:\([^)]*\))?\s*)*)((?:(?:public|private|global|virtual|abstract|with|without|inherited|sharing)\s+)*)class\s+([A-Za-z][A-Za-z0-9_]*)[^{;]*\{/gi
+  let pos = 0
+  while (pos < code.length) {
+    decl.lastIndex = pos
+    const m = decl.exec(code)
+    if (!m) break
+    const open = m.index + m[0].length - 1
+    const end = blockEnd(code, open)
+    if (end < 0) break
+    out.push({ start: m.index, end, name: m[3], text: code.slice(m.index, end), isTest: /@isTest/i.test(m[1]) })
+    pos = end
+  }
+  return out
+}
+
+// Turns AI output into exactly one top-level test class: drops markdown, explanations and
+// copies of the code under test, and moves extra helper classes (mocks) inside the test class.
+export function cleanApex(text: string, codeUnderTest?: string): string {
   let s = text.trim()
   const fence = /```[a-zA-Z]*\s*([\s\S]*?)```/.exec(s)
   if (fence) s = fence[1].trim()
-  const start = s.search(/@isTest|@IsTest|\bprivate\s+class|\bpublic\s+class/i)
-  if (start > 0) s = s.slice(start)
-  return s.trim()
+  const classes = topLevelClasses(s)
+  if (!classes.length) return s
+  const main = classes.find(c => c.isTest) || classes.find(c => /test/i.test(c.name)) || classes[0]
+  // Keep helper classes (mocks, wrappers); drop duplicates, other test classes and the code under test.
+  const helpers = classes.filter(c => c !== main && c.name !== main.name && c.name !== codeUnderTest && (!/test/i.test(c.name) || /mock/i.test(c.name)))
+  if (!helpers.length) return main.text.trim()
+  const inner = helpers.map(h => h.text.replace(/^\s*@isTest\s*/i, '').replace(/^\s*(?:global|public)\s+/i, 'private ').replace(/\bglobal\b/g, 'public')).map(t => '\n    ' + t.trim().replace(/\n/g, '\n    ') + '\n').join('')
+  const close = main.text.lastIndexOf('}')
+  return (main.text.slice(0, close).trimEnd() + '\n' + inner + '}').trim()
+}
+
+// Plain-English hints for cryptic compile errors, added to the fix request.
+export function compileHint(message: string): string {
+  if (/Missing '<EOF>'/i.test(message)) return "\nHint: this error means the code contains more than one top-level class or extra text after the class. Apex allows only one top-level class per file. Put any mock or helper classes INSIDE the test class as inner classes, and do not include the class under test."
+  if (/Variable does not exist|Field does not exist|Invalid field/i.test(message)) return '\nHint: a field or variable name is wrong. Use only fields listed in the schema or used in the code under test.'
+  if (/Method does not exist|Method is not visible/i.test(message)) return '\nHint: a method name or signature is wrong, or the method is private. Call only public methods that exist in the code under test, with the right parameters.'
+  return ''
 }
 
 // ---------- Save to org, run, and fix (sandboxes and developer orgs only) ----------
