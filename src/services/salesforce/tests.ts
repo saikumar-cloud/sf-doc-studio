@@ -163,7 +163,10 @@ export function cleanApex(text: string, codeUnderTest?: string, codeUsesRecords 
   if (!codeUsesRecords) s = removeUnneededSetup(s)
   const classes = topLevelClasses(s)
   if (!classes.length) return s
-  const main = classes.find(c => c.isTest) || classes.find(c => /test/i.test(c.name)) || classes[0]
+  let main = classes.find(c => c.isTest) || classes.find(c => /test/i.test(c.name)) || classes[0]
+  // A test class must not implement the interfaces of the code under test (Database.Batchable, Queueable...).
+  const decl = /^([^{]*?\bclass\s+\w+)\s+(?:implements|extends)\b[^{]*\{/
+  if (decl.test(main.text) && !/mock/i.test(main.name)) main = { ...main, text: main.text.replace(decl, '$1 {') }
   // Keep helper classes (mocks, wrappers); drop duplicates, other test classes and the code under test.
   const helpers = classes.filter(c => c !== main && c.name !== main.name && c.name !== codeUnderTest && (!/test/i.test(c.name) || /mock/i.test(c.name)))
   if (!helpers.length) return main.text.trim()

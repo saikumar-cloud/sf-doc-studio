@@ -129,6 +129,12 @@ export default function TestWriter({ instanceUrl, accessToken, apiKey, objects, 
     let id = savedId
     let name = testClassName(code) || testName
 
+    const explainBlocked = (msg: string) => {
+      const broken = [...msg.matchAll(/Class (\w+) : ([^\n]+)/g)].pop()
+      const reason = broken ? broken[2].replace(/Dependent class is invalid and needs recompilation:?/i, '').replace(/\s*If you are attempting to use a custom field[\s\S]*$/, '').trim().replace(/\.$/, '') : ''
+      log(`Stopped: this isn't a problem with the test. ${broken ? `The class ${broken[1]} doesn't compile in this org${reason ? ` (${reason})` : ''}.` : 'A class it depends on does not compile in this org.'} Salesforce refuses to save any test for code that depends on a broken class, even one written by hand. Open ${broken ? broken[1] : 'that class'} in the Developer Console, fix the error and save it, then run this again.`, 'info')
+    }
+
     // One save-and-run; returns null on success, or the problem text.
     const attemptOnce = async (label: string): Promise<{ problem: string, run?: TestRun, blocking?: boolean }> => {
       log(`${label}: saving ${name} to the org...`)
@@ -147,8 +153,7 @@ export default function TestWriter({ instanceUrl, accessToken, apiKey, objects, 
         log('Compile error: ' + msg, 'err')
         if (/Dependent class is invalid/i.test(msg)) {
           // The class under test (or something it calls) doesn't compile in this org. No test can fix that.
-          const broken = [...msg.matchAll(/Class (\w+) : ([^\n]+)/g)].pop()
-          log(`Stopped: this isn't a problem with the test. ${broken ? `The class ${broken[1]} doesn't compile in this org (${broken[2].replace(/Dependent class is invalid and needs recompilation:?/i, '').trim() || 'it needs recompiling'}).` : 'A class it depends on does not compile in this org.'} Salesforce won't save any test for code that depends on it. Open ${broken ? broken[1] : 'that class'} in the Developer Console, fix and save it (or use Setup → Apex Classes → Compile all classes), then run this again.`, 'info')
+          explainBlocked(msg)
           return { problem: msg, blocking: true }
         }
         return { problem: 'Compile error: ' + msg + compileHint(msg) }
@@ -175,6 +180,25 @@ export default function TestWriter({ instanceUrl, accessToken, apiKey, objects, 
     }
 
     try {
+      // Preflight: make sure the class under test (and everything it calls) compiles in this org.
+      // If it doesn't, no test can be saved, so stop before spending AI attempts.
+      if (picked) {
+        log(`Checking that ${picked.name} compiles in this org...`)
+        const checkName = await freeClassName(instanceUrl, accessToken, 'SFDocStudio_CompileCheck')
+        try {
+          const checkId = await saveClass(instanceUrl, accessToken, checkName, `@isTest\nprivate class ${checkName} {\n    static Type t = ${picked.name}.class;\n}`)
+          await deleteClass(instanceUrl, accessToken, checkId).catch(() => {})
+        } catch (e) {
+          if (e instanceof SessionExpiredError) throw e
+          const msg = (e as Error).message
+          if (/Dependent class is invalid|needs recompilation/i.test(msg)) {
+            log('Compile error: ' + msg, 'err')
+            explainBlocked(msg)
+            setRunningInOrg(false)
+            return
+          }
+        }
+      }
       if (!id) {
         const free = await freeClassName(instanceUrl, accessToken, name)
         if (free !== name) { log(`A class named ${name} already exists, so this one is saved as ${free}.`); code = renameClass(code, name, free); name = free; setResult(code) }
@@ -182,6 +206,7 @@ export default function TestWriter({ instanceUrl, accessToken, apiKey, objects, 
       let lastRun: TestRun | undefined
       let passed = false
       let blocked = false
+      let lastProblem = ''
       const maxAttempts = builtWithoutAI ? 1 : 3
       for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         const r = await attemptOnce(`Attempt ${attempt}`)
@@ -189,6 +214,8 @@ export default function TestWriter({ instanceUrl, accessToken, apiKey, objects, 
         if (!r.problem) { passed = true; setFinal({ passed: true, run: r.run!, name }); break }
         if (r.blocking) { blocked = true; break }
         if (attempt === maxAttempts || builtWithoutAI) break
+        if (r.problem === lastProblem) { log('The AI repeated the same mistake, so SF Doc Studio stops asking it.'); break }
+        lastProblem = r.problem
         log('Asking the AI to fix it...')
         try {
           let fixed = cleanApex(await askAI(buildFixPrompt(prompt, code, r.problem), apiKey), picked?.name, needsRecords)
