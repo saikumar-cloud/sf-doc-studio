@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import { listApex, fetchApexBody, buildTestPrompt, cleanApex, compileHint, testClassName, renameClass, freeClassName, saveClass, deleteClass, runTests, buildFixPrompt, type ApexItem, type TestRun } from '../services/salesforce/tests'
+import { listApex, fetchApexBody, buildTestPrompt, cleanApex, compileHint, usesRecords, failureHint, orgAutomationProblem, testClassName, renameClass, freeClassName, saveClass, deleteClass, runTests, buildFixPrompt, type ApexItem, type TestRun } from '../services/salesforce/tests'
 import { SessionExpiredError, getOrgInfo, type OrgInfo } from '../services/salesforce/data'
 import { askAI, aiErrorText, parseFallback } from '../services/ai'
 import type { SFObject } from '../services/salesforce/metadata'
@@ -36,6 +36,7 @@ export default function TestWriter({ instanceUrl, accessToken, apiKey, objects, 
   const [final, setFinal] = useState<{ passed: boolean, run: TestRun, name: string } | null>(null)
   const [fixFallback, setFixFallback] = useState('')
   const [pasteOpen, setPasteOpen] = useState(false)
+  const [needsRecords, setNeedsRecords] = useState(true)
   const [pasteText, setPasteText] = useState('')
 
   const fail = (e: unknown) => { if (e instanceof SessionExpiredError) onExpired(); else setError((e as Error).message) }
@@ -58,12 +59,14 @@ export default function TestWriter({ instanceUrl, accessToken, apiKey, objects, 
     try {
       setStep('Reading the code...')
       const { body, table } = await fetchApexBody(instanceUrl, accessToken, item)
+      const recs = item.type === 'ApexTrigger' || usesRecords(body)
+      setNeedsRecords(recs)
       if (/@isTest/i.test(body.slice(0, 400))) setIsTestAlready(true)
       setStep('Checking required fields on the objects it uses...')
       const prompt = await buildTestPrompt(instanceUrl, accessToken, item, body, objects, table)
       setPrompt(prompt)
       setStep('Writing the test class (this can take 20–60 seconds)...')
-      try { setResult(cleanApex(await askAI(prompt, apiKey), item.name)) }
+      try { setResult(cleanApex(await askAI(prompt, apiKey), item.name, recs)) }
       catch (e) { setResult(aiErrorText(e)) }
     } catch (e) { fail(e) }
     setStep(''); setLoading(false)
@@ -80,7 +83,7 @@ export default function TestWriter({ instanceUrl, accessToken, apiKey, objects, 
     if (!result || isProduction) return
     setRunningInOrg(true); setRunLog([]); setFinal(null); setFixFallback(''); setError('')
     const log = (text: string, tone: 'info' | 'ok' | 'err' = 'info') => setRunLog(l => [...l, { text, tone }])
-    let code = cleanApex(result, picked?.name)
+    let code = cleanApex(result, picked?.name, needsRecords)
     if (code !== result) setResult(code)
     let id = savedId
     let name = testClassName(code) || testName
@@ -110,13 +113,19 @@ export default function TestWriter({ instanceUrl, accessToken, apiKey, objects, 
             break
           }
           problem = `${run.failures.length} of ${run.run} test methods failed:\n` + run.failures.map(f => `- ${f.method}: ${f.message}\n  ${f.stack}`).join('\n')
-          log(problem, 'err')
+          // Show each distinct error once, with the methods it affected.
+          const groups = new Map<string, string[]>()
+          for (const f of run.failures) groups.set(f.message.trim(), [...(groups.get(f.message.trim()) || []), f.method])
+          log(`${run.failures.length} of ${run.run} test methods failed:\n` + [...groups].map(([msg, methods]) => `- ${methods.join(', ')}:\n  ${msg.replace(/\n\s*\n/g, '\n')}`).join('\n'), 'err')
+          const orgIssue = orgAutomationProblem(run.failures)
+          if (orgIssue) log(`Note: these failures come from automation in your org, not from the test itself. ${orgIssue.trigger} fails when test records are saved${orgIssue.cause ? ': ' + orgIssue.cause : ''}${orgIssue.where ? ' (' + orgIssue.where + ')' : ''}. ${needsRecords ? 'Fix that trigger, or the tests that need these records will keep failing.' : 'The code under test needs no records, so the AI will remove the test data.'}`, 'info')
+          problem += failureHint(problem, needsRecords)
           if (attempt === 3) { setFinal({ passed: false, run, name }) }
         }
         if (attempt === 3) { log('Stopped after 3 attempts. Try "Write a new version", or fix the class yourself and use "Paste a version".', 'err'); break }
         log('Asking the AI to fix it...')
         try {
-          let fixed = cleanApex(await askAI(buildFixPrompt(prompt, code, problem), apiKey), picked?.name)
+          let fixed = cleanApex(await askAI(buildFixPrompt(prompt, code, problem), apiKey), picked?.name, needsRecords)
           const n = testClassName(fixed)
           if (n && n !== name) fixed = renameClass(fixed, n, name)
           code = fixed; setResult(code)
@@ -137,7 +146,7 @@ export default function TestWriter({ instanceUrl, accessToken, apiKey, objects, 
   }
 
   const usePasted = () => {
-    const code = cleanApex(pasteText, picked?.name)
+    const code = cleanApex(pasteText, picked?.name, needsRecords)
     if (!code) return
     setResult(code); setPasteText(''); setPasteOpen(false); setRunLog([]); setFinal(null); setFixFallback('')
   }

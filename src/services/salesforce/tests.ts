@@ -70,10 +70,10 @@ export async function buildTestPrompt(
 
 Requirements:
 - Class name: ${testName}. Annotate with @isTest and make it private. Do not use SeeAllData=true.
-- Create test data in a @TestSetup method. Set every required field listed below so inserts pass validation.
+- Test data: ONLY if the code under test queries or changes records, create those records in a @TestSetup method and set every required field listed below. If the code does not use records, do not insert anything and do not add a @TestSetup method.
 - Cover every public and global method (or, for a trigger, every insert/update/delete path): a positive case, a negative or exception case, and a bulk case with 200 records where the code handles lists.
 - Wrap the code under test in Test.startTest() and Test.stopTest().
-- Use System.assertEquals / System.assertNotEquals with a clear message on every assertion; assert real outcomes (field values, record counts, exceptions), not just that no error occurred.
+- Use System.assertEquals / System.assertNotEquals with a clear message, and assert real outcomes: returned values, field values queried back, record counts, or exceptions. Never compare a value with itself (for example System.assertEquals('x', 'x')). If a method returns nothing and changes no records (for example it only writes System.debug), just call it for each branch and use System.assert(true, 'message').
 - Callouts: add an inner class implementing HttpCalloutMock and call Test.setMock.
 - Batch: Database.executeBatch inside start/stop. Queueable: System.enqueueJob. Schedulable: System.schedule with a cron string. Future methods: call them inside start/stop.
 - Use only objects and fields that appear in the code or in the schema below. Aim for at least 90% coverage.
@@ -82,26 +82,29 @@ Requirements:
 Apex syntax rules (this is Apex, not Java or JUnit):
 - Every statement ends with a semicolon. Every opening brace has a matching closing brace.
 - Assertions are System.assertEquals(expected, actual, 'message'), System.assertNotEquals(...) or System.assert(condition, 'message'). Never use assertThat, Assertions., expect( or JUnit annotations.
-- Test methods are written as: @isTest static void methodName() { ... }
+- Test methods are written as: @isTest static void methodName() { ... }   (the annotation is @isTest, never @Test)
 - Query records back after the code runs: Account result = [SELECT Id, Name FROM Account WHERE Id = :acc.Id];
 - To test an expected exception: try { ...; System.assert(false, 'Expected an exception'); } catch (Exception e) { System.assert(e.getMessage() != null, 'Exception expected'); }
 
-Example of a correct test class (style only; write your own for the code below):
+Example of a correct test class (style only; write your own for the code below). It tests a class that uses no records, so it inserts nothing:
 @isTest
-private class AccountServiceTest {
-    @TestSetup
-    static void setup() {
-        insert new Account(Name = 'Test Account');
+private class DiscountServiceTest {
+    @isTest
+    static void appliesDiscountForLargeOrders() {
+        Test.startTest();
+        Decimal result = DiscountService.priceAfterDiscount(200);
+        Test.stopTest();
+        System.assertEquals(180, result, '10% discount expected for orders of 200 or more');
     }
 
     @isTest
-    static void markHotSetsRating() {
-        Account acc = [SELECT Id FROM Account LIMIT 1];
-        Test.startTest();
-        AccountService.markHot(acc.Id);
-        Test.stopTest();
-        Account result = [SELECT Rating FROM Account WHERE Id = :acc.Id];
-        System.assertEquals('Hot', result.Rating, 'Rating should be Hot');
+    static void rejectsNegativeAmounts() {
+        try {
+            DiscountService.priceAfterDiscount(-1);
+            System.assert(false, 'Expected an exception for a negative amount');
+        } catch (IllegalArgumentException e) {
+            System.assert(e.getMessage() != null, 'Exception expected');
+        }
     }
 }
 
@@ -149,10 +152,12 @@ function topLevelClasses(code: string): TopClass[] {
 
 // Turns AI output into exactly one top-level test class: drops markdown, explanations and
 // copies of the code under test, and moves extra helper classes (mocks) inside the test class.
-export function cleanApex(text: string, codeUnderTest?: string): string {
+export function cleanApex(text: string, codeUnderTest?: string, codeUsesRecords = true): string {
   let s = text.trim()
   const fence = /```[a-zA-Z]*\s*([\s\S]*?)```/.exec(s)
   if (fence) s = fence[1].trim()
+  s = s.replace(/@Test(?![A-Za-z])/g, '@isTest')          // JUnit-style annotation
+  if (!codeUsesRecords) s = removeUnneededSetup(s)
   const classes = topLevelClasses(s)
   if (!classes.length) return s
   const main = classes.find(c => c.isTest) || classes.find(c => /test/i.test(c.name)) || classes[0]
@@ -253,4 +258,43 @@ Previous version:
 ${code}
 
 Return the complete corrected test class. Fix the reported problem and anything else that would fail. Keep the same class name. Output only the Apex code.`
+}
+
+// Does the code under test read or write records? (SOQL, SOSL, DML or Database methods)
+export function usesRecords(body: string): boolean {
+  const code = body.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/\/\/.*$/gm, ' ').replace(/'(?:[^'\\]|\\.)*'/g, "''")
+  return /\[\s*(SELECT|FIND)\b/i.test(code) || /\b(insert|update|delete|upsert|undelete|merge)\s+[A-Za-z_(\[]/i.test(code) || /\bDatabase\s*\.\s*(query|insert|update|delete|upsert|executeBatch|getQueryLocator)/i.test(code) || /\bTrigger\b/.test(code)
+}
+
+// Removes a @TestSetup method when the code under test uses no records and no test method queries them.
+function removeUnneededSetup(code: string): string {
+  const m = /@TestSetup\s+(?:(?:static|private|public)\s+)*void\s+\w+\s*\([^)]*\)\s*\{/i.exec(code)
+  if (!m) return code
+  const end = blockEnd(code, m.index + m[0].length - 1)
+  if (end < 0) return code
+  const rest = code.slice(0, m.index) + code.slice(end)
+  if (/\[\s*SELECT\b/i.test(rest)) return code  // tests read the setup data: keep it
+  return rest.replace(/\n\s*\n\s*\n/g, '\n\n')
+}
+
+// Plain-English hints for test failures that the AI tends to misread.
+export function failureHint(problem: string, codeUsesRecords: boolean): string {
+  const hints: string[] = []
+  if (/CANNOT_INSERT_UPDATE_ACTIVATE_ENTITY/.test(problem)) {
+    hints.push(codeUsesRecords
+      ? 'Hint: a trigger or automation in the org failed while the test inserted or updated records. Change the test data so it does not hit that automation, and only insert records the code under test needs.'
+      : 'Hint: the code under test does not use any records, so the test must not insert any. Remove the @TestSetup method and all insert/update statements.')
+  }
+  if (/REQUIRED_FIELD_MISSING|FIELD_CUSTOM_VALIDATION_EXCEPTION/.test(problem)) hints.push('Hint: test data fails validation. Set the required fields listed in the schema, with valid values.')
+  return hints.length ? '\n' + hints.join('\n') : ''
+}
+
+// When every failure comes from org automation (not the test), name the trigger so the user can fix it.
+export function orgAutomationProblem(failures: { message: string }[]): { trigger: string, cause: string, where: string } | null {
+  if (!failures.length || !failures.every(f => /CANNOT_INSERT_UPDATE_ACTIVATE_ENTITY/.test(f.message))) return null
+  const msg = failures[0].message
+  const trigger = /,\s*(\w+): execution of (\w+)/.exec(msg)
+  const cause = /caused by:\s*([^\n]+)/.exec(msg)
+  const where = /(Class\.\w+\.\w+: line \d+)/.exec(msg)
+  return { trigger: trigger ? `${trigger[1]} (${trigger[2]})` : 'a trigger', cause: cause ? cause[1].trim() : '', where: where ? where[1] : '' }
 }
