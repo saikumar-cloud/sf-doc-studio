@@ -77,6 +77,9 @@ Requirements:
 - Callouts: add an inner class implementing HttpCalloutMock and call Test.setMock.
 - Batch: Database.executeBatch inside start/stop. Queueable: System.enqueueJob. Schedulable: System.schedule with a cron string. Future methods: call them inside start/stop.
 - Use only objects and fields that appear in the code or in the schema below. Aim for at least 90% coverage.
+- Governor limits: never put SOQL queries or DML (insert/update/delete) inside loops in the test. Build records in a List and insert the list once. Call Test.startTest() and Test.stopTest() exactly once per test method.
+- Batch classes: in a test, Database.executeBatch runs only one execute() with up to 200 records, so create at most 200 records for the batch to process.
+- Use only real Apex APIs. To run a batch: Database.executeBatch(new MyBatch(), 200). Do not invent classes or methods.
 - Output only the Apex code for the test class. No explanation, no markdown fences.
 
 Apex syntax rules (this is Apex, not Java or JUnit):

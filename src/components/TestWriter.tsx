@@ -1,10 +1,10 @@
 import { useEffect, useMemo, useState } from 'react'
 import { listApex, fetchApexBody, buildTestPrompt, cleanApex, compileHint, usesRecords, failureHint, orgAutomationProblem, testClassName, renameClass, freeClassName, saveClass, deleteClass, runTests, buildFixPrompt, type ApexItem, type TestRun } from '../services/salesforce/tests'
-import { SessionExpiredError, getOrgInfo, type OrgInfo } from '../services/salesforce/data'
+import { SessionExpiredError, getOrgInfo, describeFull, type OrgInfo } from '../services/salesforce/data'
 import { askAI, aiErrorText, parseFallback } from '../services/ai'
 import type { SFObject } from '../services/salesforce/metadata'
 import AIText from './AIText'
-import { generateCoverageTest, localSyntaxProblem } from '../services/salesforce/testgen'
+import { generateCoverageTest, localSyntaxProblem, buildSetup, queryInfo, limitWarnings, type SchemaObject, type LimitWarning } from '../services/salesforce/testgen'
 
 interface Props {
   instanceUrl: string
@@ -40,6 +40,7 @@ export default function TestWriter({ instanceUrl, accessToken, apiKey, objects, 
   const [needsRecords, setNeedsRecords] = useState(true)
   const [sourceBody, setSourceBody] = useState('')
   const [builtWithoutAI, setBuiltWithoutAI] = useState(false)
+  const [warnings, setWarnings] = useState<LimitWarning[] | null>(null)
   const [pasteText, setPasteText] = useState('')
 
   const fail = (e: unknown) => { if (e instanceof SessionExpiredError) onExpired(); else setError((e as Error).message) }
@@ -58,11 +59,11 @@ export default function TestWriter({ instanceUrl, accessToken, apiKey, objects, 
 
   const generate = async (item: { name: string, type: 'ApexClass' | 'ApexTrigger' }) => {
     setPicked(item); setResult(''); setError(''); setCopied(false); setIsTestAlready(false); setLoading(true)
-    setRunLog([]); setFinal(null); setFixFallback(''); setSavedId(undefined)
+    setRunLog([]); setFinal(null); setFixFallback(''); setSavedId(undefined); setWarnings(null)
     try {
       setStep('Reading the code...')
       const { body, table } = await fetchApexBody(instanceUrl, accessToken, item)
-      setSourceBody(body); setBuiltWithoutAI(false)
+      setSourceBody(body); setBuiltWithoutAI(false); setWarnings(limitWarnings(body))
       const recs = item.type === 'ApexTrigger' || usesRecords(body)
       setNeedsRecords(recs)
       if (/@isTest/i.test(body.slice(0, 400))) setIsTestAlready(true)
@@ -84,13 +85,37 @@ export default function TestWriter({ instanceUrl, accessToken, apiKey, objects, 
 
   const canBuildWithoutAI = picked?.type === 'ApexClass' && !!sourceBody && !!generateCoverageTest(sourceBody, [], 'X')
 
-  // Builds a coverage test from the code itself, no AI involved.
-  const buildQuick = (className?: string) => generateCoverageTest(sourceBody, objects.map(o => o.name), className || baseName)
+  // Builds a coverage test from the code itself, no AI involved. If the class queries records,
+  // it also creates test data for those objects (describing them to fill required fields).
+  const buildQuick = async (className?: string): Promise<string | null> => {
+    const names = objects.map(o => o.name)
+    let setup = ''
+    try {
+      const known = new Map(names.map(n => [n.toLowerCase(), n]))
+      const queried = queryInfo(sourceBody).objects.map(o => known.get(o.toLowerCase())).filter((o): o is string => !!o).slice(0, 2)
+      const schema: Record<string, SchemaObject> = {}
+      for (const o of queried) {
+        const d = await describeFull(instanceUrl, accessToken, o)
+        schema[o] = { name: o, fields: d.fields, childRelationships: d.childRelationships }
+        const rels = queryInfo(sourceBody).objects.map(x => x.toLowerCase())
+        for (const c of d.childRelationships) {
+          if (c.relationshipName && rels.includes(c.relationshipName.toLowerCase()) && !schema[c.childSObject]) {
+            const cd = await describeFull(instanceUrl, accessToken, c.childSObject)
+            schema[c.childSObject] = { name: c.childSObject, fields: cd.fields, childRelationships: cd.childRelationships }
+          }
+        }
+      }
+      setup = buildSetup(sourceBody, schema, names)
+    } catch (e) { if (e instanceof SessionExpiredError) throw e }
+    return generateCoverageTest(sourceBody, names, className || baseName, setup)
+  }
 
-  const quickCoverage = () => {
-    const code = buildQuick()
+  const quickCoverage = async () => {
+    setError('')
+    let code: string | null = null
+    try { code = await buildQuick() } catch (e) { fail(e); return }
     if (!code) { setError('A quick coverage test can only be built for classes with public methods.'); return }
-    setResult(code); setBuiltWithoutAI(true); setRunLog([]); setFinal(null); setFixFallback(''); setError(''); setSavedId(undefined)
+    setResult(code); setBuiltWithoutAI(true); setRunLog([]); setFinal(null); setFixFallback(''); setSavedId(undefined)
   }
 
   // Save the draft to the org, run it, and let the AI fix compile errors or failing tests (up to 3 tries).
@@ -105,7 +130,7 @@ export default function TestWriter({ instanceUrl, accessToken, apiKey, objects, 
     let name = testClassName(code) || testName
 
     // One save-and-run; returns null on success, or the problem text.
-    const attemptOnce = async (label: string): Promise<{ problem: string, run?: TestRun }> => {
+    const attemptOnce = async (label: string): Promise<{ problem: string, run?: TestRun, blocking?: boolean }> => {
       log(`${label}: saving ${name} to the org...`)
       const local = localSyntaxProblem(code)
       if (local) {
@@ -118,8 +143,15 @@ export default function TestWriter({ instanceUrl, accessToken, apiKey, objects, 
       } catch (e) {
         if (e instanceof SessionExpiredError) throw e
         id = undefined; setSavedId(undefined)
-        log('Compile error: ' + (e as Error).message, 'err')
-        return { problem: 'Compile error: ' + (e as Error).message + compileHint((e as Error).message) }
+        const msg = (e as Error).message
+        log('Compile error: ' + msg, 'err')
+        if (/Dependent class is invalid/i.test(msg)) {
+          // The class under test (or something it calls) doesn't compile in this org. No test can fix that.
+          const broken = [...msg.matchAll(/Class (\w+) : ([^\n]+)/g)].pop()
+          log(`Stopped: this isn't a problem with the test. ${broken ? `The class ${broken[1]} doesn't compile in this org (${broken[2].replace(/Dependent class is invalid and needs recompilation:?/i, '').trim() || 'it needs recompiling'}).` : 'A class it depends on does not compile in this org.'} Salesforce won't save any test for code that depends on it. Open ${broken ? broken[1] : 'that class'} in the Developer Console, fix and save it (or use Setup → Apex Classes → Compile all classes), then run this again.`, 'info')
+          return { problem: msg, blocking: true }
+        }
+        return { problem: 'Compile error: ' + msg + compileHint(msg) }
       }
       log('Running the tests...')
       const run = await runTests(instanceUrl, accessToken, name)
@@ -131,6 +163,11 @@ export default function TestWriter({ instanceUrl, accessToken, apiKey, objects, 
       const groups = new Map<string, string[]>()
       for (const f of run.failures) groups.set(f.message.trim(), [...(groups.get(f.message.trim()) || []), f.method])
       log(`${run.failures.length} of ${run.run} test methods failed:\n` + [...groups].map(([msg, methods]) => `- ${methods.join(', ')}:\n  ${msg.replace(/\n\s*\n/g, '\n')}`).join('\n'), 'err')
+      const limitHit = run.failures.find(f => /System\.LimitException/.test(f.message))
+      if (limitHit) {
+        const inClass = picked && new RegExp(`Class\\.${picked.name}\\.`).test(limitHit.stack + limitHit.message)
+        log(`Note: a governor limit was hit (${limitHit.message.replace(/^System\.LimitException:\s*/, '')}). ${inClass ? `The stack trace points to ${picked!.name} itself: it does too much work per transaction (for example a query or DML inside a loop). Fixing the class is the real fix.` : 'It happened in the test or in other automation, not in the class under test.'}`, 'info')
+      }
       const orgIssue = orgAutomationProblem(run.failures)
       if (orgIssue) log(`Note: these failures come from automation in your org, not from the test itself. ${orgIssue.trigger} fails when test records are saved${orgIssue.cause ? ': ' + orgIssue.cause : ''}${orgIssue.where ? ' (' + orgIssue.where + ')' : ''}. ${needsRecords ? 'Fix that trigger, or the tests that need these records will keep failing.' : 'The code under test needs no records, so the AI will remove the test data.'}`, 'info')
       problem += failureHint(problem, needsRecords)
@@ -144,11 +181,13 @@ export default function TestWriter({ instanceUrl, accessToken, apiKey, objects, 
       }
       let lastRun: TestRun | undefined
       let passed = false
+      let blocked = false
       const maxAttempts = builtWithoutAI ? 1 : 3
       for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         const r = await attemptOnce(`Attempt ${attempt}`)
         lastRun = r.run || lastRun
         if (!r.problem) { passed = true; setFinal({ passed: true, run: r.run!, name }); break }
+        if (r.blocking) { blocked = true; break }
         if (attempt === maxAttempts || builtWithoutAI) break
         log('Asking the AI to fix it...')
         try {
@@ -163,8 +202,8 @@ export default function TestWriter({ instanceUrl, accessToken, apiKey, objects, 
         }
       }
 
-      if (!passed && !builtWithoutAI && canBuildWithoutAI) {
-        const quick = buildQuick(name)
+      if (!passed && !blocked && !builtWithoutAI && canBuildWithoutAI) {
+        const quick = await buildQuick(name)
         if (quick) {
           log('The AI could not produce a working test, so SF Doc Studio is building a coverage test from your code without AI...')
           code = quick; setResult(code); setBuiltWithoutAI(true); setFixFallback('')
@@ -173,9 +212,9 @@ export default function TestWriter({ instanceUrl, accessToken, apiKey, objects, 
           if (!r.problem) { passed = true; setFinal({ passed: true, run: r.run!, name }) }
         }
       }
-      if (!passed) {
+      if (!passed && !blocked) {
         if (lastRun) setFinal({ passed: false, run: lastRun, name })
-        log('Stopped. Try "Write a new version", or fix the class yourself and use "Paste a version".', 'err')
+        log('Stopped. Try "New AI version" or "Quick coverage test", or fix the class yourself and use "Paste a version".', 'err')
       }
     } catch (e) { fail(e) }
     setRunningInOrg(false)
@@ -236,6 +275,16 @@ export default function TestWriter({ instanceUrl, accessToken, apiKey, objects, 
           <div style={{ ...box, textAlign: 'center', padding: '30px 12px' }}>
             <div style={{ fontSize: '22px', marginBottom: '8px' }}>🧪</div>
             <div style={{ fontSize: '12px', color: '#8b949e' }}>{step}</div>
+          </div>
+        )}
+
+        {picked && warnings && !loading && (
+          <div style={{ ...box, borderColor: warnings.length ? '#e3b34166' : '#23863644' }}>
+            <div style={{ fontSize: '11px', fontWeight: 700, color: warnings.length ? '#e3b341' : '#3fb950', marginBottom: warnings.length ? '6px' : 0 }}>
+              {warnings.length ? `⚠️ GOVERNOR LIMIT CHECK: ${warnings.length} risk${warnings.length === 1 ? '' : 's'} in ${picked.name}` : `✅ Governor limit check: no SOQL, DML or callouts inside loops in ${picked.name}`}
+            </div>
+            {warnings.map((w, i) => <div key={i} style={{ fontSize: '11px', color: '#e6edf3', marginTop: '2px' }}>Line {w.line}: {w.text}</div>)}
+            {warnings.length > 0 && <div style={{ fontSize: '10px', color: '#8b949e', marginTop: '6px' }}>With 200 records, these can fail with System.LimitException. Move the query or DML outside the loop and work with collections (Maps, Lists).</div>}
           </div>
         )}
 

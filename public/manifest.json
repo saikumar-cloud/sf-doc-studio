@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "SF Doc Studio",
-  "version": "1.4.4",
+  "version": "1.5.0",
   "description": "Document, analyze and query your Salesforce org: impact analysis, plain-English AI explanations and SOQL. Free, no API key needed.",
   "permissions": [
     "storage",

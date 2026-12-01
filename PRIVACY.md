@@ -1,6 +1,6 @@
 # Privacy Policy - SF Doc Studio
 
-Last updated: December 1, 2026 (version 1.4.4)
+Last updated: December 1, 2026 (version 1.5.0)
 
 SF Doc Studio is a Chrome extension that documents and analyzes the configuration (metadata) of a Salesforce org you connect it to. This policy explains what the extension handles and where it goes.
 
