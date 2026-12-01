@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
-import { listApex, fetchApexBody, buildTestPrompt, cleanApex, type ApexItem } from '../services/salesforce/tests'
-import { SessionExpiredError } from '../services/salesforce/data'
-import { askAI, aiErrorText, parseFallback } from '../services/ai'
+import { listApex, fetchApexBody, buildTestPrompt, cleanApex, testClassName, renameClass, freeClassName, saveClass, deleteClass, runTests, buildFixPrompt, type ApexItem, type TestRun } from '../services/salesforce/tests'
+import { SessionExpiredError, getOrgInfo, type OrgInfo } from '../services/salesforce/data'
+import { askAI, aiErrorText, parseFallback, openInClaude } from '../services/ai'
 import type { SFObject } from '../services/salesforce/metadata'
 import AIText from './AIText'
 
@@ -28,11 +28,23 @@ export default function TestWriter({ instanceUrl, accessToken, apiKey, objects, 
   const [error, setError] = useState('')
   const [copied, setCopied] = useState(false)
   const [isTestAlready, setIsTestAlready] = useState(false)
+  const [prompt, setPrompt] = useState('')
+  const [org, setOrg] = useState<OrgInfo | null>(null)
+  const [runLog, setRunLog] = useState<{ text: string, tone: 'info' | 'ok' | 'err' }[]>([])
+  const [runningInOrg, setRunningInOrg] = useState(false)
+  const [savedId, setSavedId] = useState<string | undefined>(undefined)
+  const [final, setFinal] = useState<{ passed: boolean, run: TestRun, name: string } | null>(null)
+  const [fixFallback, setFixFallback] = useState('')
+  const [lastProblem, setLastProblem] = useState('')
+  const [pasteOpen, setPasteOpen] = useState(false)
+  const [pasteText, setPasteText] = useState('')
+  const [claudeNote, setClaudeNote] = useState('')
 
   const fail = (e: unknown) => { if (e instanceof SessionExpiredError) onExpired(); else setError((e as Error).message) }
 
   useEffect(() => {
     listApex(instanceUrl, accessToken).then(setItems).catch(fail)
+    getOrgInfo(instanceUrl, accessToken).then(setOrg).catch(() => setOrg(null))
   }, [instanceUrl, accessToken])
 
   useEffect(() => { if (preset) generate(preset) }, [])
@@ -44,12 +56,14 @@ export default function TestWriter({ instanceUrl, accessToken, apiKey, objects, 
 
   const generate = async (item: { name: string, type: 'ApexClass' | 'ApexTrigger' }) => {
     setPicked(item); setResult(''); setError(''); setCopied(false); setIsTestAlready(false); setLoading(true)
+    setRunLog([]); setFinal(null); setFixFallback(''); setLastProblem(''); setSavedId(undefined); setClaudeNote('')
     try {
       setStep('Reading the code...')
       const { body, table } = await fetchApexBody(instanceUrl, accessToken, item)
       if (/@isTest/i.test(body.slice(0, 400))) setIsTestAlready(true)
       setStep('Checking required fields on the objects it uses...')
       const prompt = await buildTestPrompt(instanceUrl, accessToken, item, body, objects, table)
+      setPrompt(prompt)
       setStep('Writing the test class (this can take 20–60 seconds)...')
       try { setResult(cleanApex(await askAI(prompt, apiKey))) }
       catch (e) { setResult(aiErrorText(e)) }
@@ -58,7 +72,83 @@ export default function TestWriter({ instanceUrl, accessToken, apiKey, objects, 
   }
 
   const isCode = result && !parseFallback(result) && !result.startsWith('Failed:')
-  const testName = picked ? (picked.name.length > 36 ? picked.name.slice(0, 36) : picked.name) + 'Test' : 'MyTest'
+  const baseName = picked ? (picked.name.length > 36 ? picked.name.slice(0, 36) : picked.name) + 'Test' : 'MyTest'
+  const testName = (result && testClassName(result)) || baseName
+
+  const isProduction = org ? org.isProduction : true
+
+  // Save the draft to the org, run it, and let the AI fix compile errors or failing tests (up to 3 tries).
+  const runInOrg = async () => {
+    if (!result || isProduction) return
+    setRunningInOrg(true); setRunLog([]); setFinal(null); setFixFallback(''); setError('')
+    const log = (text: string, tone: 'info' | 'ok' | 'err' = 'info') => setRunLog(l => [...l, { text, tone }])
+    let code = result
+    let id = savedId
+    let name = testClassName(code) || testName
+    try {
+      if (!id) {
+        const free = await freeClassName(instanceUrl, accessToken, name)
+        if (free !== name) { log(`A class named ${name} already exists, so this one is saved as ${free}.`); code = renameClass(code, name, free); name = free; setResult(code) }
+      }
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        log(`Attempt ${attempt}: saving ${name} to the org...`)
+        let problem = ''
+        try {
+          id = await saveClass(instanceUrl, accessToken, name, code, id)
+          setSavedId(id)
+        } catch (e) {
+          if (e instanceof SessionExpiredError) throw e
+          id = undefined; setSavedId(undefined)
+          problem = 'Compile error: ' + (e as Error).message
+          log(problem, 'err')
+        }
+        if (!problem) {
+          log('Running the tests...')
+          const run = await runTests(instanceUrl, accessToken, name)
+          if (!run.failures.length) {
+            log(`✅ All ${run.run} tests passed.`, 'ok')
+            setFinal({ passed: true, run, name }); setLastProblem('')
+            break
+          }
+          problem = `${run.failures.length} of ${run.run} test methods failed:\n` + run.failures.map(f => `- ${f.method}: ${f.message}\n  ${f.stack}`).join('\n')
+          log(problem, 'err')
+          if (attempt === 3) { setFinal({ passed: false, run, name }) }
+        }
+        setLastProblem(problem)
+        if (attempt === 3) { log('Stopped after 3 attempts. Try "Improve with Claude" below.', 'err'); break }
+        log('Asking the AI to fix it...')
+        try {
+          let fixed = cleanApex(await askAI(buildFixPrompt(prompt, code, problem), apiKey))
+          const n = testClassName(fixed)
+          if (n && n !== name) fixed = renameClass(fixed, n, name)
+          code = fixed; setResult(code)
+        } catch (e) {
+          setFixFallback(aiErrorText(e))
+          log("The AI couldn't make the fix here. Use Claude below.", 'err')
+          break
+        }
+      }
+    } catch (e) { fail(e) }
+    setRunningInOrg(false)
+  }
+
+  const removeFromOrg = async () => {
+    if (!savedId) return
+    try { await deleteClass(instanceUrl, accessToken, savedId); setSavedId(undefined); setFinal(null); setRunLog(l => [...l, { text: 'Deleted the test class from the org.', tone: 'info' }]) }
+    catch (e) { fail(e) }
+  }
+
+  const improveWithClaude = async () => {
+    const text = lastProblem ? buildFixPrompt(prompt, result, lastProblem) : prompt + '\n\nA first draft is below. Review it, fix any Apex syntax or logic errors, and return the complete improved test class.\n\n' + result
+    const ok = await openInClaude(text)
+    setClaudeNote(ok ? 'Copied. Paste it into the Claude tab that just opened, then use "Paste a version" below to bring Claude\'s class back here.' : "Claude is open, but copying failed. Try again.")
+  }
+
+  const usePasted = () => {
+    const code = cleanApex(pasteText)
+    if (!code) return
+    setResult(code); setPasteText(''); setPasteOpen(false); setRunLog([]); setFinal(null); setFixFallback('')
+  }
 
   const copy = async () => {
     try { await navigator.clipboard.writeText(result); setCopied(true); setTimeout(() => setCopied(false), 2000) } catch { setCopied(false) }
@@ -120,11 +210,55 @@ export default function TestWriter({ instanceUrl, accessToken, apiKey, objects, 
               <div style={{ fontSize: '10px', color: '#8b949e', marginTop: '8px', lineHeight: 1.5 }}>
                 This is a starting draft: review it, deploy it to a sandbox (Developer Console, VS Code or your pipeline), run it, and adjust anything that fails. Salesforce requires 75% coverage to deploy to production.
               </div>
-              <button onClick={() => generate(picked)} style={{ ...btn('#21262d'), color: '#8b949e', width: '100%', marginTop: '8px' }}>↻ Write another version</button>
+              <button onClick={runInOrg} disabled={runningInOrg || isProduction} style={{ ...btn('linear-gradient(135deg, #238636, #1a7f37)', runningInOrg || isProduction), width: '100%', marginTop: '10px' }}>
+                {runningInOrg ? 'Working...' : '▶ Save & run in this org'}
+              </button>
+              <div style={{ fontSize: '10px', color: isProduction ? '#e3b341' : '#484f58', marginTop: '4px', lineHeight: 1.5 }}>
+                {isProduction
+                  ? (org ? 'Saving and running tests is only available in sandboxes and developer orgs. Copy the class into a sandbox instead.' : 'Checking org type...')
+                  : 'Saves the class to this org, runs it, and lets the AI fix compile errors or failing tests (up to 3 tries).'}
+              </div>
+              <div style={{ display: 'flex', gap: '6px', marginTop: '8px' }}>
+                <button onClick={improveWithClaude} disabled={runningInOrg} style={{ ...btn('linear-gradient(135deg, #d97757, #b55a3c)', runningInOrg), flex: 1 }}>✨ Improve with Claude</button>
+                <button onClick={() => generate(picked)} disabled={runningInOrg} style={{ ...btn('#21262d', runningInOrg), color: '#8b949e', flex: 1 }}>↻ New version</button>
+              </div>
+              {claudeNote && <div style={{ fontSize: '11px', color: '#3fb950', marginTop: '6px' }}>{claudeNote}</div>}
+              <button onClick={() => setPasteOpen(o => !o)} style={{ background: 'none', border: 'none', color: '#58a6ff', cursor: 'pointer', fontSize: '11px', marginTop: '8px', padding: 0 }}>{pasteOpen ? '▾' : '▸'} Paste a version (for example from Claude)</button>
+              {pasteOpen && (
+                <div style={{ marginTop: '6px' }}>
+                  <textarea value={pasteText} onChange={e => setPasteText(e.target.value)} rows={6} spellCheck={false} placeholder="Paste the full test class here"
+                    style={{ width: '100%', boxSizing: 'border-box', background: '#0d1117', border: '1px solid #30363d', borderRadius: '6px', color: '#79c0ff', fontSize: '11px', padding: '8px', outline: 'none', fontFamily: 'ui-monospace, Menlo, monospace' }} />
+                  <button onClick={usePasted} disabled={!pasteText.trim()} style={{ ...btn('#1f6feb', !pasteText.trim()), width: '100%', marginTop: '4px' }}>Use this version</button>
+                </div>
+              )}
             </div>
           ) : (
             <div style={box}><AIText text={result} purpose="code" /></div>
           )
+        )}
+
+        {runLog.length > 0 && (
+          <div style={box}>
+            <div style={{ fontSize: '11px', fontWeight: 700, color: '#8b949e', marginBottom: '6px' }}>SAVE & RUN</div>
+            {runLog.map((l, i) => (
+              <div key={i} style={{ fontSize: '11px', whiteSpace: 'pre-wrap', wordBreak: 'break-word', marginBottom: '4px', color: l.tone === 'ok' ? '#3fb950' : l.tone === 'err' ? '#ff7b72' : '#e6edf3', fontFamily: l.tone === 'err' ? 'ui-monospace, Menlo, monospace' : 'inherit' }}>{l.text}</div>
+            ))}
+            {final && (
+              <div style={{ marginTop: '8px', paddingTop: '8px', borderTop: '1px solid #21262d' }}>
+                <div style={{ fontSize: '12px', fontWeight: 700, color: final.passed ? '#3fb950' : '#e3b341' }}>
+                  {final.passed ? `✅ ${final.name} is saved and all tests pass` : `⚠️ ${final.name} is saved, but some tests still fail`}
+                </div>
+                {final.run.coverage.filter(c => c.name !== final.name).map(c => (
+                  <div key={c.name} style={{ fontSize: '11px', color: c.percent >= 75 ? '#3fb950' : '#e3b341', marginTop: '2px' }}>Coverage of {c.name}: {c.percent}%{c.percent < 75 ? ' (75% is needed to deploy to production)' : ''}</div>
+                ))}
+                <div style={{ display: 'flex', gap: '6px', marginTop: '8px' }}>
+                  {savedId && <button onClick={() => chrome.tabs.create({ url: `${instanceUrl}/${savedId}` })} style={{ ...btn('#21262d'), color: '#58a6ff', flex: 1 }}>Open in Salesforce</button>}
+                  {savedId && <button onClick={removeFromOrg} style={{ ...btn('#21262d'), color: '#ff7b72', flex: 1 }}>Delete from org</button>}
+                </div>
+              </div>
+            )}
+            {fixFallback && <div style={{ marginTop: '8px' }}><AIText text={fixFallback} purpose="code" /></div>}
+          </div>
         )}
 
         {error && <div style={{ ...box, borderColor: '#cf222e66', color: '#ff7b72', fontSize: '12px', wordBreak: 'break-word' }}>⚠️ {error}</div>}

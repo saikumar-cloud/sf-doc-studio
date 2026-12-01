@@ -30,7 +30,7 @@ WHAT IT DOES
 • Plain-English queries: type "show open cases older than a year" and get the results straight away; the query is shown so you can reuse or edit it
 • Insert, Update, Delete and Upsert tabs: fill in a simple form or paste CSV, see a preview of every affected record, then confirm. Production orgs need an extra typed confirmation
 • Debug Log Explainer: pick a recent debug log or paste one; see errors, stack traces and governor limits instantly, then let AI explain what failed, why, and how to fix it
-• Apex Test Writer: pick any Apex class or trigger and get a complete starting test class with test data, positive, negative and bulk tests, and callout mocks
+• Apex Test Writer: pick any Apex class or trigger and get a complete starting test class with test data, positive, negative and bulk tests, and callout mocks. In sandboxes and developer orgs, Save & run saves it, runs it, fixes compile errors and failing tests automatically, and shows coverage
 
 HOW IT WORKS
 1. Log in to Salesforce in Chrome as usual, then click the extension and press Connect. No extra sign-in, no connected app, no admin setup. Works with production orgs and sandboxes
