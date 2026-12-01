@@ -5,7 +5,7 @@ import { parseFallback, openInClaude, enableChromeAI, type FallbackReason } from
 const REASONS: Record<FallbackReason, string> = {
   unsupported: "Free on-device AI isn't available on this device or Chrome version.",
   not_ready: 'Free on-device AI needs a one-time setup on this computer.',
-  too_long: 'This one is too long for the free on-device AI.',
+  too_long: 'This one is too long for the free on-device AI. Claude handles long code much better.',
   error: "The free on-device AI couldn't answer this one.",
 }
 
@@ -43,7 +43,7 @@ function Markdown({ text }: { text: string }) {
   )
 }
 
-function OpenInClaudeCard({ prompt, reason, purpose }: { prompt: string, reason: FallbackReason, purpose: 'explain' | 'query' }) {
+function OpenInClaudeCard({ prompt, reason, purpose }: { prompt: string, reason: FallbackReason, purpose: 'explain' | 'query' | 'code' }) {
   const [copied, setCopied] = useState<boolean | null>(null)
   const [progress, setProgress] = useState<number | null>(null)
   const [setupDone, setSetupDone] = useState(false)
@@ -77,7 +77,9 @@ function OpenInClaudeCard({ prompt, reason, purpose }: { prompt: string, reason:
       )}
 
       <div style={{ marginBottom: '8px' }}>
-        {purpose === 'query'
+        {purpose === 'code'
+          ? <>{reason === 'not_ready' ? 'Or get' : 'Get'} the test class free from Claude: we copy the request and open Claude. Paste it with <strong>Ctrl+V</strong> (<strong>⌘V</strong> on Mac), then copy the test class Claude writes.</>
+          : purpose === 'query'
           ? <>{reason === 'not_ready' ? 'Or get' : 'Get'} the statement free from Claude: we copy the request and open Claude. Paste it with <strong>Ctrl+V</strong> (<strong>⌘V</strong> on Mac), then copy Claude's statement back into the editor here.</>
           : <>{reason === 'not_ready' ? 'Or get' : 'Get'} the full explanation free in Claude: we copy the prompt and open Claude, then you paste it with <strong>Ctrl+V</strong> (<strong>⌘V</strong> on Mac).</>}
       </div>
@@ -93,7 +95,7 @@ function OpenInClaudeCard({ prompt, reason, purpose }: { prompt: string, reason:
 }
 
 // Renders an AI answer, an "Open in Claude" fallback, or an error message.
-export default function AIText({ text, purpose = 'explain' }: { text: string, purpose?: 'explain' | 'query' }) {
+export default function AIText({ text, purpose = 'explain' }: { text: string, purpose?: 'explain' | 'query' | 'code' }) {
   const fb = parseFallback(text)
   if (fb) return <OpenInClaudeCard prompt={fb.prompt} reason={fb.reason} purpose={purpose} />
   if (text.startsWith('Failed:')) return <div style={{ textAlign: 'left', fontSize: '12px', color: '#ff7b72', wordBreak: 'break-word' }}>{text}</div>

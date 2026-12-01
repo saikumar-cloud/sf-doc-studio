@@ -11,6 +11,8 @@ AI-powered Salesforce documentation and impact analyzer Chrome extension.
 - Query Editor: SOQL with results table and CSV export
 - Plain-English questions that run straight away
 - Insert, Update, Delete and Upsert tabs (forms or CSV) with preview and confirmation, plus an extra confirmation in production
+- Debug Log Explainer: instant error and limit summary plus AI diagnosis
+- Apex Test Writer: AI-drafted test classes for any class or trigger
 - OmniStudio support
 - No sign-in setup: uses the Salesforce login already open in your browser (production and sandbox)
 

@@ -1,6 +1,6 @@
 # Privacy Policy - SF Doc Studio
 
-Last updated: November 17, 2026 (version 1.3.0)
+Last updated: December 1, 2026 (version 1.4.0)
 
 SF Doc Studio is a Chrome extension that documents and analyzes the configuration (metadata) of a Salesforce org you connect it to. This policy explains what the extension handles and where it goes.
 
@@ -29,13 +29,22 @@ The documentation and impact features read metadata (how your org is configured)
 - Insert, Update, Delete and Upsert forms: the values and CSV you enter are sent only to your own Salesforce org, after you preview and confirm.
 - Reads the org name and type, to warn you when you are working in production.
 
+**Debug Log Explainer (only when you use it):**
+- Lists recent debug logs (ApexLog records) in your org and downloads the one you choose. Debug logs can contain record data, such as field values and debug output.
+- The summary (errors, stack traces, governor limits) is worked out on your computer.
+- When you click "Explain with AI", a shortened excerpt of the log is given to the AI. Email addresses and phone numbers are hidden by default (you can turn this off).
+- If you have no logs and choose "Start a 30-minute debug log for me" and confirm, the extension creates a debug level named "SF Doc Studio" and a 30-minute trace flag for your user, the same as Setup → Debug Logs.
+
+**Apex Test Writer (only when you use it):**
+- Reads the code of the Apex class or trigger you choose and the required fields of the objects it uses, and gives them to the AI to draft a test class. The draft is shown to you to copy or download; nothing is saved to your org.
+
 ## Plain-English queries
 
 When you ask for a query in plain English, the AI receives your request text plus the names, labels and picklist values of the fields on the objects you mention. It never receives record data. The AI only drafts a statement into the editor; nothing runs until you click Run, and data changes still need your confirmation.
 
 ## Where AI explanations are processed
 
-SF Doc Studio picks one of three ways to answer an AI action (explanations and plain-English queries):
+SF Doc Studio picks one of three ways to answer an AI action (explanations, plain-English queries, debug log diagnosis and test class drafts):
 
 1. **On-device (default, free).** If your Chrome supports its built-in AI (Gemini Nano), the explanation is generated on your own computer. The metadata is not sent anywhere.
 2. **Open in Claude (free, only when you click it).** If on-device AI is not available, or an item is too long for it, the extension offers a "Copy prompt & open Claude" button. Clicking it copies the prompt to your clipboard and opens claude.ai in a new tab. Nothing is sent unless you paste the prompt into Claude yourself; after that it is handled under your own Claude account and Anthropic's terms.

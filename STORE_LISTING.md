@@ -29,6 +29,8 @@ WHAT IT DOES
 • Query Editor: run SOQL, see results in a table, export to CSV
 • Plain-English queries: type "show open cases older than a year" and get the results straight away; the query is shown so you can reuse or edit it
 • Insert, Update, Delete and Upsert tabs: fill in a simple form or paste CSV, see a preview of every affected record, then confirm. Production orgs need an extra typed confirmation
+• Debug Log Explainer: pick a recent debug log or paste one; see errors, stack traces and governor limits instantly, then let AI explain what failed, why, and how to fix it
+• Apex Test Writer: pick any Apex class or trigger and get a complete starting test class with test data, positive, negative and bulk tests, and callout mocks
 
 HOW IT WORKS
 1. Log in to Salesforce in Chrome as usual, then click the extension and press Connect. No extra sign-in, no connected app, no admin setup. Works with production orgs and sandboxes
@@ -37,7 +39,8 @@ HOW IT WORKS
 
 PRIVACY
 • Safe by design: data only changes after you preview the affected records and confirm. Production orgs need an extra typed confirmation
-• AI only sees your request and field names, never record data
+• Plain-English queries only give the AI your request and field names, never record data
+• Debug logs can contain record data: emails and phone numbers are hidden by default, and with on-device AI the log never leaves your computer
 • No servers, no analytics, no tracking. By default AI runs on your own computer; your data goes to Anthropic only if you paste a prompt into Claude or add your own API key
 • Uses the Salesforce login already open in your browser; your session is never stored or sent anywhere except your own org
 • An optional API key stays in your browser and can be cleared any time in Settings
@@ -56,7 +59,7 @@ SF Doc Studio is an independent project and is not affiliated with or endorsed b
 ## Privacy practices tab
 
 **Single purpose:**
-SF Doc Studio helps Salesforce admins and developers understand and work with the org they connect to: it documents objects, fields and automations, shows what depends on a field, explains metadata with AI, and provides a query editor to read and, after explicit confirmation, change records.
+SF Doc Studio helps Salesforce admins and developers understand and work with the org they connect to: it documents objects, fields and automations, shows what depends on a field, explains metadata and debug logs with AI, drafts Apex test classes, and provides a query editor to read and, after explicit confirmation, change records.
 
 **Permission justifications:**
 

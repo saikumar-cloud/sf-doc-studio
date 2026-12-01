@@ -12,8 +12,10 @@ import { fetchOmniStudioComponents, explainOmniComponent } from './services/sale
 import { aiErrorText, activeEngine, enableChromeAI, AIUnavailableError } from './services/ai'
 import AIText from './components/AIText'
 import QueryEditor from './components/QueryEditor'
+import DebugLogs from './components/DebugLogs'
+import TestWriter from './components/TestWriter'
 
-type View = 'objects' | 'object-doc' | 'fields' | 'impact' | 'settings' | 'omni' | 'query'
+type View = 'objects' | 'object-doc' | 'fields' | 'impact' | 'settings' | 'omni' | 'query' | 'logs' | 'tests'
 
 function App() {
   const [connecting, setConnecting] = useState(false)
@@ -43,6 +45,8 @@ function App() {
   const [apiKey, setApiKey] = useState('')
   const [aiEngine, setAiEngine] = useState<string>('')
   const [aiSetupProgress, setAiSetupProgress] = useState<number | null>(null)
+  const [testPreset, setTestPreset] = useState<{ name: string, type: 'ApexClass' | 'ApexTrigger' } | undefined>(undefined)
+  const [testReturn, setTestReturn] = useState<View>('objects')
   const [activeTab, setActiveTab] = useState<'overview'|'fields'|'save-sequence'>('overview')
   const [selectedComponent, setSelectedComponent] = useState<{name:string, type:string} | null>(null)
   const [saveSequence, setSaveSequence] = useState('')
@@ -489,6 +493,10 @@ Object stats:
             <div style={{ fontSize: '13px', fontWeight: '700' }}>{typeIcon} {selectedComponent.name}</div>
             <div style={{ fontSize: '11px', color: typeColor }}>{selectedComponent.type}</div>
           </div>
+          {(selectedComponent.type === 'ApexClass' || selectedComponent.type === 'ApexTrigger') && (
+            <button onClick={() => { setTestPreset({ name: selectedComponent.name, type: selectedComponent.type as 'ApexClass' | 'ApexTrigger' }); setTestReturn('object-doc'); setView('tests') }}
+              style={{ background: 'none', border: '1px solid #30363d', borderRadius: '6px', color: '#8b949e', cursor: 'pointer', fontSize: '11px', padding: '4px 8px', flexShrink: 0 }}>🧪 Draft test</button>
+          )}
         </div>
         <div style={{ flex: 1, overflowY: 'auto', overflowX: 'hidden', padding: '12px' }}>
           {loadingComponent ? (
@@ -672,6 +680,24 @@ Object stats:
           )}
         </div>
       </div>
+    )
+  }
+
+  // Debug Log Explainer View
+  if (view === 'logs') {
+    return <DebugLogs instanceUrl={instanceUrl} accessToken={accessToken} apiKey={apiKey} onBack={() => setView('objects')} onExpired={handleTokenExpired} />
+  }
+
+  // Apex Test Writer View
+  if (view === 'tests') {
+    return (
+      <TestWriter
+        key={testPreset ? testPreset.type + testPreset.name : 'pick'}
+        instanceUrl={instanceUrl} accessToken={accessToken} apiKey={apiKey} objects={objects}
+        preset={testPreset}
+        onBack={() => { setTestPreset(undefined); setView(testReturn) }}
+        onExpired={handleTokenExpired}
+      />
     )
   }
 
@@ -906,6 +932,23 @@ Object stats:
           </span>
           <span style={{ color: '#58a6ff', fontSize: '16px' }}>›</span>
         </button>
+        <div style={{ display: 'flex', gap: '8px', marginTop: '8px' }}>
+          {([
+            { key: 'logs', icon: '🐞', title: 'Debug Logs', sub: 'What failed and why' },
+            { key: 'tests', icon: '🧪', title: 'Test Writer', sub: 'Draft Apex test classes' },
+          ] as const).map(t => (
+            <button key={t.key} onClick={() => { if (t.key === 'tests') { setTestPreset(undefined); setTestReturn('objects') } setView(t.key) }} style={{
+              flex: 1, display: 'flex', alignItems: 'center', gap: '8px', padding: '8px 10px', borderRadius: '10px', cursor: 'pointer',
+              border: '1px solid #30363d', background: '#161b22', color: '#fff', textAlign: 'left',
+            }}>
+              <span style={{ fontSize: '16px' }}>{t.icon}</span>
+              <span style={{ flex: 1, minWidth: 0 }}>
+                <span style={{ display: 'block', fontSize: '12px', fontWeight: 700 }}>{t.title}</span>
+                <span style={{ display: 'block', fontSize: '10px', color: '#8b949e', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{t.sub}</span>
+              </span>
+            </button>
+          ))}
+        </div>
       </div>
       <div style={{ padding: '10px 16px', borderBottom: '1px solid #21262d' }}>
         <input value={search} onChange={e => setSearch(e.target.value)} placeholder="Search objects..."
